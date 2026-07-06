@@ -172,6 +172,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
 
+    case WM_CLOSE:
+        // Внешний сигнал завершения (например, при обновлении через --install):
+        // убираем иконку и корректно выходим.
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        if (g_nid.hIcon) DestroyIcon(g_nid.hIcon);
+        DestroyWindow(hwnd);
+        return 0;
+
     case WM_DESTROY:
         PostQuitMessage(0);
         return 0;
@@ -185,11 +193,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 }
 
-void RegisterAutoStart()
+// Прописывает автозапуск (HKCU\...\Run) на указанный путь к exe.
+void SetAutoStart(const std::wstring& exePath)
 {
-    wchar_t exe[MAX_PATH];
-    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
-    std::wstring quoted = L"\"" + std::wstring(exe) + L"\"";
+    std::wstring quoted = L"\"" + exePath + L"\"";
     HKEY key;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                       0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
@@ -198,6 +205,86 @@ void RegisterAutoStart()
                        static_cast<DWORD>((quoted.size() + 1) * sizeof(wchar_t)));
         RegCloseKey(key);
     }
+}
+
+// Просит уже запущенный экземпляр закрыться и ЖДЁТ его фактического завершения
+// по хэндлу процесса. Это важно: окно уничтожается в обработчике WM_CLOSE, но
+// mutex освобождается и файл exe разблокируется только при выходе процесса —
+// строго позже. Поэтому ждём именно процесс, а не исчезновение окна, иначе
+// новый экземпляр может стартовать, наткнуться на ещё живой mutex и молча выйти.
+void CloseRunningInstance()
+{
+    for (int i = 0; i < 10; i++) {
+        HWND h = FindWindowW(L"BatteryMonitorTray", nullptr);
+        if (!h) return;
+
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        HANDLE proc = pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : nullptr;
+
+        DWORD_PTR res;
+        SendMessageTimeoutW(h, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, 2000, &res);
+
+        if (proc) {
+            WaitForSingleObject(proc, 3000); // до полного выхода: mutex/файл свободны
+            CloseHandle(proc);
+        } else {
+            Sleep(300);
+        }
+    }
+}
+
+// --install: копирует себя в %LOCALAPPDATA%\BatteryMonitor, прописывает автозапуск
+// на локальную копию (вне OneDrive) и запускает её. Годится и как обновление:
+// закрывает старый экземпляр перед перезаписью файла.
+int RunInstall()
+{
+    wchar_t localAppData[MAX_PATH];
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH)) {
+        MessageBoxW(nullptr, L"Не удалось определить LOCALAPPDATA.", L"Battery Monitor", MB_ICONERROR);
+        return 1;
+    }
+    std::wstring dir = std::wstring(localAppData) + L"\\BatteryMonitor";
+    std::wstring target = dir + L"\\BatteryMonitor.exe";
+
+    wchar_t self[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, self, MAX_PATH)) return 1;
+
+    CloseRunningInstance();
+    CreateDirectoryW(dir.c_str(), nullptr);
+
+    if (_wcsicmp(self, target.c_str()) != 0) {
+        // exe запущенного процесса заблокирован до его выхода — ретраим копирование
+        BOOL copied = FALSE;
+        for (int i = 0; i < 20 && !copied; i++) {
+            copied = CopyFileW(self, target.c_str(), FALSE);
+            if (!copied) Sleep(150);
+        }
+        if (!copied) {
+            wchar_t msg[320];
+            swprintf_s(msg, L"Не удалось скопировать в:\n%s\nОшибка %lu", target.c_str(), GetLastError());
+            MessageBoxW(nullptr, msg, L"Battery Monitor", MB_ICONERROR);
+            return 1;
+        }
+    }
+
+    SetAutoStart(target);
+
+    STARTUPINFOW si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(target.c_str(), nullptr, nullptr, nullptr, FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
+        wchar_t msg[384];
+        swprintf_s(msg, L"Скопировано и прописано в автозапуск, но не удалось запустить:\n%s\nОшибка %lu",
+                   target.c_str(), GetLastError());
+        MessageBoxW(nullptr, msg, L"Battery Monitor", MB_ICONWARNING);
+        return 1;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    MessageBoxW(nullptr, (L"Установлено и добавлено в автозапуск:\n" + target).c_str(),
+                L"Battery Monitor", MB_ICONINFORMATION);
+    return 0;
 }
 
 void RunProbe()
@@ -295,6 +382,10 @@ static void SaveIconBmp(HICON icon, const wchar_t* path)
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int)
 {
+    if (wcsstr(cmdLine, L"--install")) {
+        return RunInstall();
+    }
+
     if (wcsstr(cmdLine, L"--probe")) {
         RunProbe();
         return 0;
@@ -360,7 +451,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int)
         return 0;
     }
 
-    RegisterAutoStart();
+    // Автозапуск настраивается явно через --install (ставит exe в %LOCALAPPDATA%
+    // и прописывает автозапуск оттуда), а не при каждом обычном запуске — иначе
+    // запуск сборки из OneDrive-папки затирал бы правильный локальный путь.
 
     WNDCLASSW wc{};
     wc.lpfnWndProc = WndProc;
