@@ -1,0 +1,16 @@
+# Сборочный вывод
+bin/
+obj/
+publish/
+cpp/out/
+
+# Артефакты компиляции
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Локальные настройки Claude Code
+.claude/
